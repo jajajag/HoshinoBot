@@ -119,9 +119,25 @@ async def dragon(bot, ev):
 
 
 class ImageCache:
+    cache_file = os.path.expanduser('~/.hoshino/future_cache.json')
+
     def __init__(self):
-        self.cn_image_cache = []
-        self.tw_image_cache = []
+        self.cache = dict.fromkeys(('cn', 'tw', 'tw_ex2', 'tw_sp'), '')
+        try:
+            with open(self.cache_file, encoding='utf8') as f:
+                data = json.load(f)
+            for key in self.cache:
+                name = data.get(key)
+                if isinstance(name, str):
+                    self.cache[key] = name
+        except FileNotFoundError:
+            self.save_cache()
+        except Exception:
+            sv.logger.exception('读取千里眼缓存失败')
+
+    def save_cache(self):
+        with open(self.cache_file, 'w', encoding='utf8') as f:
+            json.dump(self.cache, f, ensure_ascii=False, indent=2)
 
     # Borrowed from https://github.com/azmiao/uma_plugin
     async def download_image(self, img_path, url):
@@ -132,31 +148,30 @@ class ImageCache:
             #f.write(response.read())
             f.write(response.content)
 
+    async def update_image(self, key, url):
+        file_name = url.split('/')[-1]
+        if not file_name:
+            return
+        img_path = R.img(f'priconne/quick/{file_name}').path
+        if not os.path.isfile(img_path):
+            await self.download_image(img_path, url)
+        if self.cache[key] != file_name:
+            self.cache[key] = file_name
+            self.save_cache()
+
     async def send_images(self, server):
-        cqcode, urls = '', []
-        if server == 'cn':
-            urls = self.cn_image_cache
-        elif server == 'tw':
-            urls = self.tw_image_cache
-        for url in urls:
-            file_name = url.split('/')[-1]
-            img_path = os.path.join(
                 R.img('priconne').path,
-                f'quick/{file_name}'
-            )
-            if not os.path.exists(img_path):
-                await self.download_image(img_path, url)
-            cqcode += str(R.img(f'priconne/quick/{file_name}').cqcode)
-        return cqcode
+        keys = ('cn',) if server == 'cn' else ('tw', 'tw_ex2', 'tw_sp')
+                cqcode += str(R.img(f'priconne/quick/{file_name}').cqcode)
+        return cqcode or '暂无可用的千里眼缓存，请稍后重试。'
 
     async def cache_image_cn(self, op):
         try:
             # Return the first image in the opus
             images = await op.get_images()
-            self.cn_image_cache = [images[1].url]
-            print(self.cn_image_cache)
-        except Exception as e:
-            return
+            await self.update_image('cn', images[1].url)
+        except Exception:
+            sv.logger.exception('更新国服千里眼失败，使用缓存')
 
     async def cache_image_tw(self, u):
         try:
@@ -169,13 +184,17 @@ class ImageCache:
             await asyncio.sleep(1)
             op = opus.Opus(op['opus_id'])
             images = await op.get_images_raw_info()
-            keywords = ('千里眼', '专二', '专三', 'SP专一', 'SP一专')
-            self.tw_image_cache = [
-                im['url'] for im in images
-                if any(k in (im.get('comment') or '').upper() for k in keywords)
-            ]
-        except Exception as e:
-            return
+            for im in images:
+                comment = ''.join((im.get('comment') or '').upper().split()).replace('專', '专')
+                if '专三' in comment or ('SP' in comment and '专' in comment):
+                else:
+                    continue
+                try:
+                    await self.update_image(key, im['url'])
+                except Exception:
+                    sv.logger.exception(f'更新台服千里眼 {key} 失败，使用缓存')
+        except Exception:
+            sv.logger.exception('获取台服千里眼失败，使用缓存')
 
 
 image_cache = ImageCache()

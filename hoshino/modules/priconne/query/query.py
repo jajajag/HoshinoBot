@@ -160,8 +160,11 @@ class ImageCache:
             self.save_cache()
 
     async def send_images(self, server):
-                R.img('priconne').path,
         keys = ('cn',) if server == 'cn' else ('tw', 'tw_ex2', 'tw_sp')
+        cqcode = ''
+        for key in keys:
+            file_name = self.cache[key]
+            if file_name and os.path.isfile(R.img(f'priconne/quick/{file_name}').path):
                 cqcode += str(R.img(f'priconne/quick/{file_name}').cqcode)
         return cqcode or '暂无可用的千里眼缓存，请稍后重试。'
 
@@ -187,6 +190,11 @@ class ImageCache:
             for im in images:
                 comment = ''.join((im.get('comment') or '').upper().split()).replace('專', '专')
                 if '专三' in comment or ('SP' in comment and '专' in comment):
+                    key = 'tw_sp'
+                elif '专二' in comment:
+                    key = 'tw_ex2'
+                elif '千里眼' in comment:
+                    key = 'tw'
                 else:
                     continue
                 try:

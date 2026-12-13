@@ -6,7 +6,7 @@ from collections import defaultdict
 from pathlib import Path
 
 import aiohttp
-from aiocqhttp.message import Message, MessageSegment, escape
+from aiocqhttp.message import Message, MessageSegment
 from nonebot import NLPSession, permission as perm
 
 from hoshino import Service, config, priv
@@ -137,10 +137,10 @@ async def _answer(http, group, speaker, content):
             _text(f'发言人 {speaker}（仅标识，不入画）请求绘图：' + text[5:]), *images
         ], store=False)
         if not image:
-            return '未生成图片，请调整描述后再试。'
+            return '生成图片失败，请调整描述后再试！'
         reply = MessageSegment.image('base64://' + image)
     else:
-        reply = escape(_strip_urls(text))
+        reply = _strip_urls(text)
 
     usage = data.get('usage') or {}
     state = {'id': data['id'], 'summary': summary}
@@ -226,6 +226,12 @@ async def _images(http, urls):
     return parts
 
 
+async def _reply(bot, ev, content):
+    msg = Message(f'[CQ:reply,id={ev.message_id}]')
+    msg.append(MessageSegment.text(content) if isinstance(content, str) else content)
+    await bot.send(ev, msg, at_sender=False)
+
+
 @sv.on_natural_language(
     only_to_me=False,
     only_short_message=False,
@@ -241,10 +247,10 @@ async def llm(session: NLPSession):
     limited = user_id not in config.SUPERUSERS
     if limited:
         if user_id in _pending:
-            await bot.send(ev, '上一个问题还在处理中，请稍后再问。', at_sender=True)
+            await _reply(bot, ev, '上一个问题还在处理中，请稍后再问！')
             return
         if not llm_limiter.check(user_id):
-            await bot.send(ev, f'已达到每日提问次数上限（{MAX_DAILY}）！', at_sender=True)
+            await _reply(bot, ev, f'已达到每日提问次数上限（{MAX_DAILY}）！')
             return
         _pending.add(user_id)
 
@@ -260,15 +266,12 @@ async def llm(session: NLPSession):
                 llm_limiter.increase(user_id)
     except GeminiError as exc:
         sv.logger.error(f'Gemini {API_VERSION} HTTP {exc.code}: {exc}')
-        reply = {
-            404: '当前模型不可用，请管理员检查 Gemini 模型和 API 版本。',
-            429: '大模型请求过多或额度不足，请稍后再试。',
-        }.get(exc.code, '请求大模型失败，请稍后再试。')
+        reply = f'请求LLM失败，错误代码：{exc.code}！'
     except Exception:
         sv.logger.exception('Gemini 请求失败')
-        reply = '请求大模型失败，请稍后再试。'
+        reply = '请求LLM失败，请稍后再试！'
     finally:
         if limited:
             _pending.discard(user_id)
 
-    await bot.send(ev, reply or '没有获取到有效回复。')
+    await _reply(bot, ev, reply or '没有获取到有效回复，怪哦。')

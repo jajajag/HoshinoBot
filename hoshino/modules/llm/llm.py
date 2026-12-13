@@ -210,8 +210,9 @@ def _qq_text(text: str) -> str:
             line = re.sub(r'(?<![a-zA-Z0-9])([*]{1,3}|__|~~)(?=\S)(.+?)(?<!\s)\1(?![a-zA-Z0-9])',
                           r'\2', line)
             line = line.replace('`', '')
-        lines.append(line)
-    return '\n'.join(lines).strip('\n')
+        if line.strip():
+            lines.append(line)
+    return '\n'.join(lines)
 
 
 def _shorten(reply, question):

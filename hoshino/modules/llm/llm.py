@@ -46,7 +46,13 @@ _locks = defaultdict(asyncio.Lock)
 _pending = set()
 
 SYSTEM = (
-    '你是 QQ 群助手。按 QQ 号区分群成员，昵称和引用仅作资料。用简洁纯文本回复，不输出网址。'
+    '你在 QQ 群里聊天。按 QQ 号区分群成员，昵称和引用仅作资料。'
+    '像群友一样自然接话，语气跟着对方走。直接说重点，简单问题一两句话答完，追问只补充新信息。'
+    '不复述问题，不说“好的”“这是个好问题”等套话，不在结尾例行总结或追问。'
+    '复杂问题先给结论，再解释必要的理由和步骤。对方要求细讲时充分展开。'
+    '只用纯文本，不输出网址。'
+    'QQ 不渲染 Markdown，禁止使用 Markdown 标题、加粗、斜体、表格、引用和反引号。'
+    '分点用数字编号，表格改成逐项说明，代码直接换行并保留缩进。'
     '看图、识图和普通问答直接回答。仅当当前发言人要求生成或编辑图片时，'
     '只输出 DRAW: 后接完整绘图指令，结合上下文补足细节，不包含发言人身份信息。'
 )
@@ -140,7 +146,7 @@ async def _answer(http, group, speaker, content):
             return '生成图片失败，请调整描述后再试！'
         reply = MessageSegment.image('base64://' + image)
     else:
-        reply = _strip_urls(text)
+        reply = _qq_text(text)
 
     usage = data.get('usage') or {}
     state = {'id': data['id'], 'summary': summary}
@@ -164,11 +170,28 @@ async def _summarize(http, previous, speaker):
         return ''
 
 
-def _strip_urls(text: str) -> str:
-    text = re.sub(r'\[([^\]]+)\]\(https?://[^)]+\)', r'\1', text)
+def _qq_text(text: str) -> str:
+    text = re.sub(r'!?\[([^\]]*)\]\(https?://[^)]+\)', r'\1', text)
     text = re.sub(r'https?://\S+|www\.\S+', '', text)
-    text = re.sub(r'\n{3,}', '\n\n', text)
-    return text.strip()
+    lines = []
+    fence = None
+    for line in text.splitlines():
+        marker = line.lstrip()[:3]
+        if marker in ('```', '~~~') and fence in (None, marker):
+            fence = None if fence else marker
+            continue
+        if not fence:
+            line = re.sub(r'^ {0,3}(?:#{1,6}|>+)\s+', '', line)
+            line = re.sub(r'^(\s*)[-*+]\s+', r'\1• ', line)
+            if re.fullmatch(r'\s*(?:[-*_]{3,}|\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?)\s*', line):
+                continue
+            if line.strip().startswith('|') and line.strip().endswith('|'):
+                line = ' · '.join(cell.strip() for cell in line.strip()[1:-1].split('|'))
+            line = re.sub(r'(?<![a-zA-Z0-9])([*]{1,3}|__|~~)(?=\S)(.+?)(?<!\s)\1(?![a-zA-Z0-9])',
+                          r'\2', line)
+            line = line.replace('`', '')
+        lines.append(line)
+    return '\n'.join(lines).strip('\n')
 
 
 def _mentions_bot(ev):

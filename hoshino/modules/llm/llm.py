@@ -33,13 +33,14 @@ def _setting(name, default=None):
             or getattr(legacy, name, None) or default)
 
 
-MODEL = _setting('MODEL', 'gemini-flash-latest')
+MODEL = _setting('MODEL', 'gemini-4-hydrogen')
 API_VERSION = _setting('API_VERSION', 'v1beta')
 IMAGE_MODEL = _setting('IMAGE_MODEL', 'gemini-nano-banana-3')
 MAX_DAILY = 10
 MAX_IMAGES = 4
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_CONTEXT = 32768
+MAX_REPLY_CHARS = 300
 SESSION_FILE = Path.home() / '.hoshino' / 'llm_sessions.json'
 llm_limiter = DailyNumberLimiter(MAX_DAILY)
 _locks = defaultdict(asyncio.Lock)
@@ -61,7 +62,8 @@ SYSTEM = (
     '不要复述问题，不要客套，不要说教，不要主动总结或追问。'
 
     '遇到真正的知识性问题，拿出师父的耐心，直接准确地回答。'
-    '除非对方要求详细解释，否则只说必要的信息。'
+    '闲聊尽量一句话，普通问答先说结论，控制在150字内。追问只说新增信息。'
+    '只有明确要求详解、长文或代码时才展开。'
     '不知道的事情可以搜索，不要编造。'
 
     '按QQ号区分不同群成员，结合昵称和聊天历史理解话题。'
@@ -141,7 +143,8 @@ async def _answer(http, group, speaker, content):
         try:
             data, text, _ = await _call(
                 http, MODEL, history + content, **options, system_instruction=SYSTEM,
-                tools=[{'type': 'google_search'}], generation_config={'max_output_tokens': 4096})
+                tools=[{'type': 'google_search'}],
+                generation_config={'thinking_level': 'low', 'max_output_tokens': 4096})
             break
         except GeminiError as e:
             overflow = re.search(r'context (length|window)|token count|too many tokens', str(e), re.I)
@@ -179,7 +182,8 @@ async def _summarize(http, previous, speaker):
     try:
         _, summary, _ = await _call(
             http, MODEL, f'当前发言人 {speaker}。' + SUMMARY,
-            previous_interaction_id=previous, generation_config={'max_output_tokens': 6144})
+            previous_interaction_id=previous,
+            generation_config={'thinking_level': 'low', 'max_output_tokens': 6144})
         return summary
     except (GeminiError, aiohttp.ClientError, asyncio.TimeoutError, ValueError):
         sv.logger.warning('摘要失败，未生成新摘要')
@@ -208,6 +212,17 @@ def _qq_text(text: str) -> str:
             line = line.replace('`', '')
         lines.append(line)
     return '\n'.join(lines).strip('\n')
+
+
+def _shorten(reply, question):
+    if not isinstance(reply, str) or len(reply) <= MAX_REPLY_CHARS:
+        return reply
+    if re.search(r'详[细解]|展开|细说|具体说|长文|全文|完整|代码|脚本|逐步|长篇', question):
+        return reply
+    suffix = '…（想看详情可 @我 说“展开”）'
+    head = reply[:MAX_REPLY_CHARS - len(suffix)]
+    end = max(head.rfind(c) for c in '。！？!?\n')
+    return (head[:end + 1] if end > 0 else head).rstrip() + suffix
 
 
 def _mentions_bot(ev):
@@ -301,6 +316,7 @@ async def llm(session: NLPSession):
             if not content:
                 return
             reply = await _answer(http, group, speaker, content)
+            reply = _shorten(reply, ev.message.extract_plain_text())
             if reply and limited:
                 llm_limiter.increase(user_id)
     except GeminiError as exc:

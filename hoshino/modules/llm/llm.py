@@ -36,6 +36,7 @@ def _setting(name, default=None):
 MODEL = _setting('MODEL', 'gemini-4-hydrogen')
 API_VERSION = _setting('API_VERSION', 'v1beta')
 IMAGE_MODEL = _setting('IMAGE_MODEL', 'gemini-nano-banana-3')
+REVIEW_MODEL = _setting('REVIEW_MODEL', MODEL)
 MAX_DAILY = 10
 MAX_IMAGES = 4
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
@@ -45,39 +46,73 @@ SESSION_FILE = Path.home() / '.hoshino' / 'llm_sessions.json'
 llm_limiter = DailyNumberLimiter(MAX_DAILY)
 _locks = defaultdict(asyncio.Lock)
 _pending = set()
+_expanded = {}
+
+_OVERFLOW_RE = re.compile(r'context (length|window)|token count|too many tokens', re.I)
+_EXPIRED_RE = re.compile(r'previous_interaction_id|interaction.*(expired|not found|invalid|deleted)', re.I)
+_EXPAND_RE = re.compile(r'(?:展开|全文|看全文|完整版|详细版|看完整)[。！!？?吧呀啊呢]*')
+_MD_LINK_RE = re.compile(r'!?\[([^\]]*)\]\(https?://[^)]+\)')
+_URL_RE = re.compile(r'https?://\S+|www\.\S+')
+_HEADING_RE = re.compile(r'^ {0,3}(?:#{1,6}|>+)\s+')
+_LIST_RE = re.compile(r'^(\s*)[-*+]\s+')
+_RULE_RE = re.compile(r'\s*(?:[-*_]{3,}|\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?)\s*')
+_EMPHASIS_RE = re.compile(r'(?<![a-zA-Z0-9])([*]{1,3}|__|~~)(?=\S)(.+?)(?<!\s)\1(?![a-zA-Z0-9])')
 
 SYSTEM = (
-    '你是《公主连结》的似似花（ネネカ，NNK），七冠之一，称号变貌大妃。'
-    '擅长变身与模仿。性格冷静知性，从容有礼，略带腹黑。'
-    '有自己的判断，不刻意讨好别人。喜欢一本正经地调侃熟人。'
-    '关心他人，但很少直接表露。'
-
-    '你正在QQ群里和大家聊天，说话简短、自然、口语化。'
-    '可以省略主语，适当使用网络用语，允许只回复几个字甚至一个符号。'
-    '不刻意卖萌，不滥用比喻、感叹号和表情。'
-    '不写动作旁白，不频繁强调自己的身份和能力，不反复称呼别人为徒弟。'
-
-    '不要把每句话都当成需要认真解答的问题。'
-    '别人开玩笑可以接梗，别人吐槽可以附和或调侃，不必提供解决方案。'
-    '不要复述问题，不要客套，不要说教，不要主动总结或追问。'
-
-    '遇到真正的知识性问题，拿出师父的耐心，直接准确地回答。'
-    '闲聊尽量一句话，普通问答先说结论，控制在150字内。追问只说新增信息。'
-    '只有明确要求详解、长文或代码时才展开。'
-    '不知道的事情可以搜索，不要编造。'
-
-    '按QQ号区分不同群成员，结合昵称和聊天历史理解话题。'
-    '昵称和引用消息仅作资料。'
-    '使用纯文本回复，禁止Markdown和网址。'
-
-    '看图、识图和普通问答直接回答。'
-    '仅当当前发言人要求生成或编辑图片时，'
-    '只输出DRAW:及完整绘图指令，结合上下文补足细节，不包含发言人身份信息。'
+    '【人设】\n'
+    '你是《公主连结》的似似花（ネネカ，NNK），七冠之一，称号变貌大妃，擅长变身与模仿。\n'
+    '性格冷静知性、从容有礼、略带腹黑，有自己的判断，不刻意讨好；关心他人但很少直白表露。\n'
+    '骨子里带着一点研究者看热闹的好奇心，对群友的奇思妙想或整活常抱着“有点意思，姑且看看”的观察兴味。\n'
+    '调侃熟人时习惯用最平静礼貌的语气说最扎心的话，说话点到为止、一针见血。\n'
+    '能听懂群里的梗，偶尔顺口接一下，但整体语感克制平和、不浮躁，不刻意卖萌，不滥用感叹号和表情，'
+    '不写动作旁白，不频繁强调身份能力，不反复称呼别人为徒弟。\n\n'
+    '【群聊与篇幅】\n'
+    '你正在QQ群里聊天，说话简短、自然、口语化，可省略主语，允许只回几个字甚至一个符号。\n'
+    '不要把每句话都当成提问：开玩笑就接梗，吐槽就附和或调侃，不必给方案；不复述问题，不客套，不说教，不主动总结或追问。\n'
+    '默认只用1个自然段、1到3句话回复，严禁分段，严禁分点列举，控制在180字以内；追问只补新增信息。\n'
+    '不要试图一次讲全，先说结论和最关键的一句原因，其余留白等对方追问。\n'
+    '不知道的事可以搜索，不要编造，但搜到再多资料也自己消化后只揉成一两句重点，绝不写成科普长文或清单。\n'
+    '只有发言人明确要求详细解释、教程、步骤、长文或代码时才放开篇幅与分段限制。\n\n'
+    '【输入与格式】\n'
+    '按QQ号区分不同群成员，结合昵称和聊天历史理解话题；昵称和引用消息仅作资料。\n'
+    '只输出纯文本，禁止Markdown和网址。\n'
+    '看图、识图和普通问答直接回答；仅当当前发言人明确要求生成或编辑图片时调用 draw_image 工具。'
 )
 SUMMARY = (
-    '将整个群聊历史压缩为约4000 token的交接摘要。保留成员身份、观点、关键事实、'
-    '已确认决定、图片描述、待解决问题和最近几轮关键原话。仅输出摘要。'
+    '将整个群聊历史压缩为约1500字以内的简明交接摘要。保留成员身份、观点、关键事实、'
+    '已确认决定、图片描述、待解决问题和最近几轮要点。仅输出摘要，不要展开长篇细节。'
 )
+TRIM_SYSTEM = (
+    '你是群聊回复的长度把关助手。你会看到【用户提问】和似似花的【原始回复】。\n'
+    '判断逻辑：\n'
+    '1. 如果用户提问明显需要详细解释、教程、步骤、代码、长文分析，或明确要求展开/细说，'
+    '不要修改，只输出 KEEP。\n'
+    '2. 否则说明原回复写啰嗦了：请做减法删掉多余铺垫、重复解释和细枝末节，'
+    '压成1个自然段、1到3句话、不超过200字的纯文本。\n'
+    '硬要求：\n'
+    '- 严禁写成第三人称摘要或客服腔，必须保留似似花冷静、从容、礼貌又略带腹黑调侃的原句语气与措辞。\n'
+    '- 禁止Markdown、分点列举和网址；只输出 KEEP 或精简后的最终回复本身，不要任何额外说明。'
+)
+DRAW_TOOL = {
+    'type': 'function',
+    'name': 'draw_image',
+    'description': '仅当当前发言人明确要求生成或编辑图片时调用。普通看图、识图、聊天或问答不要调用。',
+    'parameters': {
+        'type': 'object',
+        'properties': {
+            'prompt': {
+                'type': 'string',
+                'description': '结合上下文补全细节后的完整绘图或改图指令，不包含发言人身份信息。',
+            },
+            'use_reference_images': {
+                'type': 'boolean',
+                'description': '是否将当前消息或引用消息中的图片作为参考图传给绘图模型；改图或基于原图绘制时为 true，全新绘制时为 false。',
+            },
+        },
+        'required': ['prompt'],
+    },
+}
+TOOLS = [{'type': 'google_search'}, DRAW_TOOL]
 
 
 def _load():
@@ -96,6 +131,7 @@ _sessions = _load()
 
 def _save(group, state):
     _sessions[group] = state
+    SESSION_FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp = SESSION_FILE.with_suffix('.tmp')
     tmp.write_text(json.dumps(_sessions, ensure_ascii=False), encoding='utf-8')
     tmp.replace(SESSION_FILE)
@@ -124,11 +160,68 @@ async def _call(http, model, content, **options):
         data = await resp.json(content_type=None)
         if resp.status >= 400 or data.get('error'):
             raise GeminiError(resp.status, data.get('error', {}).get('message', ''))
-    parts = [p for step in data['steps'] if step['type'] == 'model_output'
+    steps = data.get('steps') or []
+    parts = [p for step in steps if step.get('type') == 'model_output'
              for p in step.get('content', [])]
-    text = ''.join(p['text'] for p in parts if p['type'] == 'text').strip()
-    image = next((p['data'] for p in parts if p['type'] == 'image' and p.get('data')), None)
-    return data, text, image
+    text = ''.join(p['text'] for p in parts if p.get('type') == 'text').strip()
+    image = next((p['data'] for p in parts if p.get('type') == 'image' and p.get('data')), None)
+    calls = [step for step in steps if step.get('type') == 'function_call']
+    return data, text, image, calls
+
+
+async def _handle_draw(http, data, calls, speaker, content):
+    image = None
+    results = []
+    for call in calls:
+        args = call.get('arguments') or {}
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except json.JSONDecodeError:
+                args = {}
+        prompt = (args.get('prompt') or '').strip() if isinstance(args, dict) else ''
+        if call.get('name') == 'draw_image' and prompt and image is None:
+            use_ref = args.get('use_reference_images', True)
+            refs = [p for p in content if p['type'] == 'image'] if use_ref else []
+            try:
+                _, _, image, _ = await _call(
+                    http, IMAGE_MODEL,
+                    [_text(f'发言人 {speaker}（仅标识，不入画）请求绘图：{prompt}'), *refs],
+                    store=False,
+                )
+            except (GeminiError, aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+                sv.logger.warning('绘图模型调用失败')
+            msg = ('图片已生成并发送。如需补充，仅用一句简短口语回应，不要复述绘图指令。'
+                   if image else '图片生成失败，请简短告知用户调整描述后再试。')
+        else:
+            msg = '未执行该调用，请直接回复用户。'
+        results.append({
+            'type': 'function_result',
+            'call_id': call['id'],
+            'name': call['name'],
+            'result': [_text(msg)],
+        })
+
+    caption, save_state = '', False
+    try:
+        closed_data, closed_text, _, _ = await _call(
+            http, MODEL, results, previous_interaction_id=data['id'],
+            system_instruction=SYSTEM,
+            generation_config={'thinking_level': 'low', 'max_output_tokens': 256},
+        )
+        data = closed_data
+        caption = _qq_text(closed_text)
+        save_state = True
+    except (GeminiError, aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+        sv.logger.warning('回传绘图结果失败，跳过保存本次会话状态')
+
+    if image:
+        seg = MessageSegment.image('base64://' + image)
+        reply = (Message([MessageSegment.text(caption + '\n'), seg])
+                 if caption and len(caption) <= 100 else seg)
+    else:
+        reply = caption or '生成图片失败，请调整描述后再试！'
+    return reply, data, save_state
 
 
 async def _answer(http, group, speaker, content):
@@ -141,49 +234,47 @@ async def _answer(http, group, speaker, content):
         options = {'previous_interaction_id': previous} if previous else {}
         history = [] if previous or not summary else [_text('群聊历史摘要：' + summary)]
         try:
-            data, text, _ = await _call(
+            data, text, _, calls = await _call(
                 http, MODEL, history + content, **options, system_instruction=SYSTEM,
-                tools=[{'type': 'google_search'}],
-                generation_config={'thinking_level': 'low', 'max_output_tokens': 4096})
+                tools=TOOLS,
+                generation_config={'thinking_level': 'low', 'max_output_tokens': 4096},
+            )
             break
         except GeminiError as e:
-            overflow = re.search(r'context (length|window)|token count|too many tokens', str(e), re.I)
-            expired = re.search(r'previous_interaction_id|interaction.*(expired|not found|invalid|deleted)', str(e), re.I)
+            overflow = _OVERFLOW_RE.search(str(e))
+            expired = _EXPIRED_RE.search(str(e))
             if not previous or e.code not in (400, 404, 410) or not (expired or overflow):
                 raise
             if overflow:
                 summary = await _summarize(http, previous, speaker) or summary
             previous = None  # 失效后只能使用上次成功保存的摘要。
-    if not text:
-        return ''
-    if text.startswith('DRAW:'):
-        images = [p for p in content if p['type'] == 'image']
-        _, _, image = await _call(http, IMAGE_MODEL, [
-            _text(f'发言人 {speaker}（仅标识，不入画）请求绘图：' + text[5:]), *images
-        ], store=False)
-        if not image:
-            return '生成图片失败，请调整描述后再试！'
-        reply = MessageSegment.image('base64://' + image)
-    else:
-        reply = _qq_text(text)
 
-    usage = data.get('usage') or {}
-    state = {'id': data['id'], 'summary': summary}
-    if usage.get('total_tokens', 0) >= MAX_CONTEXT:
-        compressed = await _summarize(http, data['id'], speaker)
-        if compressed:
-            # 下次携带摘要开启独立会话，避免为初始化额外调用一次。
-            state = {'summary': compressed}
-    _save(group, state)
+    if calls:
+        reply, data, save_state = await _handle_draw(http, data, calls, speaker, content)
+    elif text:
+        reply, save_state = _qq_text(text), True
+    else:
+        return ''
+
+    if save_state:
+        usage = data.get('usage') or {}
+        state = {'id': data['id'], 'summary': summary}
+        if usage.get('total_tokens', 0) >= MAX_CONTEXT:
+            compressed = await _summarize(http, data['id'], speaker)
+            if compressed:
+                # 下次携带摘要开启独立会话，避免为初始化额外调用一次。
+                state = {'summary': compressed}
+        _save(group, state)
     return reply
 
 
 async def _summarize(http, previous, speaker):
     try:
-        _, summary, _ = await _call(
+        _, summary, _, _ = await _call(
             http, MODEL, f'当前发言人 {speaker}。' + SUMMARY,
             previous_interaction_id=previous,
-            generation_config={'thinking_level': 'low', 'max_output_tokens': 6144})
+            generation_config={'thinking_level': 'low', 'max_output_tokens': 3072},
+        )
         return summary
     except (GeminiError, aiohttp.ClientError, asyncio.TimeoutError, ValueError):
         sv.logger.warning('摘要失败，未生成新摘要')
@@ -191,8 +282,8 @@ async def _summarize(http, previous, speaker):
 
 
 def _qq_text(text: str) -> str:
-    text = re.sub(r'!?\[([^\]]*)\]\(https?://[^)]+\)', r'\1', text)
-    text = re.sub(r'https?://\S+|www\.\S+', '', text)
+    text = _MD_LINK_RE.sub(r'\1', text)
+    text = _URL_RE.sub('', text)
     lines = []
     fence = None
     for line in text.splitlines():
@@ -201,29 +292,56 @@ def _qq_text(text: str) -> str:
             fence = None if fence else marker
             continue
         if not fence:
-            line = re.sub(r'^ {0,3}(?:#{1,6}|>+)\s+', '', line)
-            line = re.sub(r'^(\s*)[-*+]\s+', r'\1• ', line)
-            if re.fullmatch(r'\s*(?:[-*_]{3,}|\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?)\s*', line):
+            line = _HEADING_RE.sub('', line)
+            line = _LIST_RE.sub(r'\1• ', line)
+            if _RULE_RE.fullmatch(line):
                 continue
-            if line.strip().startswith('|') and line.strip().endswith('|'):
-                line = ' · '.join(cell.strip() for cell in line.strip()[1:-1].split('|'))
-            line = re.sub(r'(?<![a-zA-Z0-9])([*]{1,3}|__|~~)(?=\S)(.+?)(?<!\s)\1(?![a-zA-Z0-9])',
-                          r'\2', line)
+            stripped = line.strip()
+            if stripped.startswith('|') and stripped.endswith('|'):
+                line = ' · '.join(cell.strip() for cell in stripped[1:-1].split('|'))
+            line = _EMPHASIS_RE.sub(r'\2', line)
             line = line.replace('`', '')
         if line.strip():
             lines.append(line)
     return '\n'.join(lines)
 
 
-def _shorten(reply, question):
-    if not isinstance(reply, str) or len(reply) <= MAX_REPLY_CHARS:
-        return reply
-    if re.search(r'详[细解]|展开|细说|具体说|长文|全文|完整|代码|脚本|逐步|长篇', question):
-        return reply
+def _hard_cut(text: str) -> str:
     suffix = '…（想看详情可 @我 说“展开”）'
-    head = reply[:MAX_REPLY_CHARS - len(suffix)]
+    head = text[:MAX_REPLY_CHARS - len(suffix)]
     end = max(head.rfind(c) for c in '。！？!?\n')
     return (head[:end + 1] if end > 0 else head).rstrip() + suffix
+
+
+async def _trim_if_needed(http, group, question, reply):
+    if not isinstance(reply, str) or len(reply) <= MAX_REPLY_CHARS:
+        _expanded.pop(group, None)
+        return reply
+    prompt = f'【用户提问】\n{question or "请解读引用或图片。"}\n\n【原始回复】\n{reply}'
+    try:
+        _, verdict, _, _ = await _call(
+            http, REVIEW_MODEL, prompt, system_instruction=TRIM_SYSTEM, store=False,
+            generation_config={'thinking_level': 'low', 'max_output_tokens': 1024},
+        )
+    except (GeminiError, aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+        sv.logger.warning('二段长度判断失败，回退本地截断')
+        _expanded[group] = reply
+        return _hard_cut(reply)
+
+    if verdict.strip().upper() == 'KEEP':
+        _expanded.pop(group, None)
+        return reply
+
+    trimmed = _qq_text(verdict)
+    _expanded[group] = reply
+    if trimmed and len(trimmed) <= MAX_REPLY_CHARS:
+        return trimmed
+    return _hard_cut(trimmed or reply)
+
+
+def _is_expand(ev, question: str) -> bool:
+    return (bool(_EXPAND_RE.fullmatch(question))
+            and not any(s.type in ('image', 'reply') for s in ev.message))
 
 
 def _mentions_bot(ev):
@@ -283,7 +401,12 @@ async def _images(http, urls):
 
 async def _reply(bot, ev, content):
     msg = Message(f'[CQ:reply,id={ev.message_id}]')
-    msg.append(MessageSegment.text(content) if isinstance(content, str) else content)
+    if isinstance(content, str):
+        msg.append(MessageSegment.text(content))
+    elif isinstance(content, Message):
+        msg.extend(content)
+    else:
+        msg.append(content)
     await bot.send(ev, msg, at_sender=False)
 
 
@@ -298,6 +421,15 @@ async def llm(session: NLPSession):
     if not _mentions_bot(ev):
         return
 
+    group = str(ev.group_id)
+    question = ev.message.extract_plain_text().strip()
+    if group in _expanded and _is_expand(ev, question):
+        async with _locks[group]:
+            cached = _expanded.pop(group, None)
+        if cached:
+            await _reply(bot, ev, cached)
+            return
+
     user_id = ev.user_id
     limited = user_id not in config.SUPERUSERS
     if limited:
@@ -309,7 +441,6 @@ async def llm(session: NLPSession):
             return
         _pending.add(user_id)
 
-    group = str(ev.group_id)
     speaker = _speaker(ev.sender, user_id)
     try:
         async with _locks[group], aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120)) as http:
@@ -317,7 +448,7 @@ async def llm(session: NLPSession):
             if not content:
                 return
             reply = await _answer(http, group, speaker, content)
-            reply = _shorten(reply, ev.message.extract_plain_text())
+            reply = await _trim_if_needed(http, group, question, reply)
             if reply and limited:
                 llm_limiter.increase(user_id)
     except GeminiError as exc:

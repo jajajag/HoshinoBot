@@ -51,6 +51,12 @@ _OVERFLOW_RE = re.compile(r'context (length|window)|token count|too many tokens'
 _EXPIRED_RE = re.compile(r'previous_interaction_id|interaction.*(expired|not found|invalid|deleted)', re.I)
 _MD_LINK_RE = re.compile(r'!?\[([^\]]*)\]\(https?://[^)]+\)')
 _URL_RE = re.compile(r'https?://\S+|www\.\S+')
+_IP_RE = re.compile(
+    r'(?<![0-9A-Za-z.])'
+    r'(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)'
+    r'(?::\d{1,5})?'
+    r'(?![0-9A-Za-z.])'
+)
 _HEADING_RE = re.compile(r'^ {0,3}(?:#{1,6}|>+)\s+')
 _LIST_RE = re.compile(r'^(\s*)[-*+]\s+')
 _RULE_RE = re.compile(r'\s*(?:[-*_]{3,}|\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?)\s*')
@@ -293,6 +299,7 @@ async def _summarize(http, previous, speaker):
 def _qq_text(text: str) -> str:
     text = _MD_LINK_RE.sub(r'\1', text)
     text = _URL_RE.sub('', text)
+    text = _IP_RE.sub('', text)
     lines = []
     fence = None
     for line in text.splitlines():
